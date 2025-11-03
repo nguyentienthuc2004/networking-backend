@@ -24,7 +24,7 @@ public class TransactionController {
     @PostMapping
     public String sendTransaction() throws Exception {
 
-        for (int i = 0; i < 100000; i++) {
+        for (int i = 0; i < 10000; i++) {
 
             String transactionId = "txn-" + System.currentTimeMillis() + "-" + i;
             double amount = 8000 + new Random().nextDouble() * (11000 - 8000);
@@ -32,8 +32,13 @@ public class TransactionController {
             Transaction txn = new Transaction(
                     transactionId,
                     "USER_" + i,
-                    amount, LocalDateTime.now().toString());
+                    amount,
+                    LocalDateTime.now().toString());
+
             kafkaMessagePublisher.sendEvents(txn);
+
+            // Delay 50ms giữa các message
+            Thread.sleep(10);
         }
 
         return "✅ Transaction sent to Kafka!";

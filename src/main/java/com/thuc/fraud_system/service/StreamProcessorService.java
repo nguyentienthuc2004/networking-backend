@@ -11,7 +11,9 @@ import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.DoubleAdder;
@@ -22,16 +24,27 @@ public class StreamProcessorService {
     private final PublishProcessor<Transaction> processor = PublishProcessor.create();
     private final KafkaTemplate<String, Transaction> kafkaTemplate;
     private final SimpMessagingTemplate simpMessagingTemplate;
-
-    // metrics state
+    // Backpressure & throttling
+    private final int MAX_BUFFER_SIZE = 500; // buffer tối đa
+    private volatile boolean throttled = false;
+    // Business metrics
     private final AtomicLong totalTransactions = new AtomicLong(0);
     private final AtomicLong totalValid = new AtomicLong(0);
     private final DoubleAdder sumAmount = new DoubleAdder();
     private final AtomicReference<Double> maxAmount = new AtomicReference<>(0.0);
-    private final Deque<String> recentAlerts = new ConcurrentLinkedDeque<>();
     private final PriorityQueue<Transaction> topKHeap =
             new PriorityQueue<>(Comparator.comparingDouble(Transaction::getAmount));
     private final int TOP_K = 5;
+    private final ConcurrentLinkedDeque<String> recentAlerts = new ConcurrentLinkedDeque<>();
+
+    // Performance metrics
+    private final AtomicLong totalProcessedTransactions = new AtomicLong(0);
+    private final AtomicLong lastWindowTimeMs = new AtomicLong(System.currentTimeMillis());
+    private final DoubleAdder totalProcessingNanos = new DoubleAdder();
+    private final AtomicLong processingCount = new AtomicLong(0);
+
+    // Alert counter
+    private final AtomicLong totalAlerts = new AtomicLong(0);
     private static final double ALERT_THRESHOLD = 10000.0;
 
     public StreamProcessorService(KafkaTemplate<String, Transaction> kafkaTemplate,
@@ -43,43 +56,67 @@ public class StreamProcessorService {
     /** Nhận transaction từ Kafka consumer hoặc controller test */
     public void onNextTransaction(Transaction tx) {
         if (tx != null) {
-            processor.onNext(tx);
+            publishToChart(tx);   // gửi realtime cho chart
+            totalTransactions.incrementAndGet();
+            processor.onNext(tx); // gửi vào pipeline xử lý
         }
     }
 
-    /** Pipeline chính — xử lý realtime và publish tới UI */
+    /** Pipeline xử lý chính */
     @PostConstruct
     public void initPipeline() {
         Flowable<Transaction> flow = processor
-                .onBackpressureBuffer()
-                .observeOn(io.reactivex.schedulers.Schedulers.computation()); // xử lý async
+                .observeOn(io.reactivex.schedulers.Schedulers.computation());
 
         flow
-                .doOnNext(tx -> totalTransactions.incrementAndGet())
-                // gom buffer 50 transaction rồi gửi 100ms 1 lần
-                .buffer(50, 100, java.util.concurrent.TimeUnit.MILLISECONDS)
-                .subscribe(
-                        txList -> {
-                            // gửi từng transaction trong buffer
-                            txList.forEach(tx -> {
-                                publishToChart(tx);
-                                updateMetricsAndPublish(tx);
-                                if (tx.getAmount() > ALERT_THRESHOLD) {
-                                    handleAlert(tx);
-                                }
-                            });
-                        },
-                        Throwable::printStackTrace
-                );
+                .onBackpressureBuffer(MAX_BUFFER_SIZE,()->{
+                    throttled = true;
+
+                })
+                .buffer(50, 100, TimeUnit.MILLISECONDS)
+                .subscribe(txList -> {
+                    long nowMs = System.currentTimeMillis();
+                    int processed = txList.size();
+
+                    totalProcessedTransactions.addAndGet(processed);
+
+                    long last = lastWindowTimeMs.getAndSet(nowMs);
+                    long deltaMs = nowMs - last;
+                    double windowThroughput = deltaMs > 0 ? (processed * 1000.0) / deltaMs : 0.0;
+
+                    for (Transaction tx : txList) {
+                        long startNs = System.nanoTime();
+                        try {
+                            updateMetricsAndPublish(tx);
+                            if (tx.getAmount() > ALERT_THRESHOLD) {
+                                handleAlert(tx);
+                            }
+                        } catch (Exception e) {
+                            e.printStackTrace();
+                        } finally {
+                            long endNs = System.nanoTime();
+                            totalProcessingNanos.add((double) (endNs - startNs));
+                            processingCount.incrementAndGet();
+                        }
+                    }
+
+                    publishPerformanceMetrics(windowThroughput);
+                    publishAlertStats();
+                }, Throwable::printStackTrace);
     }
 
-
-    /** Gửi transaction thô cho UI để hiển thị chart realtime */
+    /** Gửi transaction thô cho chart realtime */
     private void publishToChart(Transaction tx) {
-        simpMessagingTemplate.convertAndSend("/topic/transactions", tx);
+        CompletableFuture.runAsync(() -> {
+            try {
+                simpMessagingTemplate.convertAndSend("/topic/transactions", tx);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        });
     }
 
-    /** Cập nhật metrics và gửi lên UI */
+    /** Cập nhật business metrics */
     private void updateMetricsAndPublish(Transaction tx) {
         totalValid.incrementAndGet();
         sumAmount.add(tx.getAmount());
@@ -95,10 +132,10 @@ public class StreamProcessorService {
         }
 
         MetricsPayload payload = buildMetrics();
-        simpMessagingTemplate.convertAndSend("/topic/metrics", payload);
+        CompletableFuture.runAsync(() ->
+                simpMessagingTemplate.convertAndSend("/topic/metrics", payload));
     }
 
-    /** Xây payload metrics */
     private MetricsPayload buildMetrics() {
         MetricsPayload m = new MetricsPayload();
         m.totalTransactions = totalTransactions.get();
@@ -117,17 +154,68 @@ public class StreamProcessorService {
         return m;
     }
 
-    /** Phát cảnh báo khi giao dịch vượt ngưỡng */
+    /** Xử lý alert transaction */
     private void handleAlert(Transaction tx) {
-        kafkaTemplate.send("fraud-alerts", tx.getTransactionId(), tx);
+        try {
+            kafkaTemplate.send("fraud-alerts", tx.getTransactionId(), tx);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
+        totalAlerts.incrementAndGet();
+
         String msg = "⚠️ ALERT user=" + tx.getUserId() +
                 " | tx=" + tx.getTransactionId() +
                 " | amount=" + tx.getAmount();
         recentAlerts.addFirst(msg);
         while (recentAlerts.size() > 50) recentAlerts.removeLast();
 
-        simpMessagingTemplate.convertAndSend("/topic/alerts",
-                new AlertPayload(tx.getTransactionId(), tx.getUserId(), tx.getAmount(),
-                        "amount > " + ALERT_THRESHOLD));
+        CompletableFuture.runAsync(() -> {
+            try {
+                simpMessagingTemplate.convertAndSend("/topic/alerts",
+                        new AlertPayload(tx.getTransactionId(), tx.getUserId(), tx.getAmount(),
+                                "amount > " + ALERT_THRESHOLD));
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        });
+    }
+
+    /** Publish performance metrics (3 số đo) */
+    private void publishPerformanceMetrics(double latestWindowThroughput) {
+        long totalProcessed = totalProcessedTransactions.get();
+        long totalIngested = totalTransactions.get();
+        long pending = Math.max(0, totalIngested - totalProcessed);
+
+        long procCount = processingCount.get();
+        double avgProcessingMs = procCount > 0 ? (totalProcessingNanos.doubleValue() / procCount) / 1_000_000.0 : 0.0;
+
+        Map<String, Object> perf = new HashMap<>();
+        perf.put("timestamp", System.currentTimeMillis());
+        perf.put("throughputWindowTxPerSec", latestWindowThroughput);
+        perf.put("pending", pending);
+        perf.put("avgProcessingMs", avgProcessingMs);
+
+        CompletableFuture.runAsync(() -> {
+            try {
+                simpMessagingTemplate.convertAndSend("/topic/performance", perf);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        });
+    }
+
+    /** Publish tổng số alert */
+    private void publishAlertStats() {
+        Map<String, Object> alertStats = new HashMap<>();
+        alertStats.put("totalAlerts", totalAlerts.get());
+
+        CompletableFuture.runAsync(() -> {
+            try {
+                simpMessagingTemplate.convertAndSend("/topic/alertStats", alertStats);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        });
     }
 }

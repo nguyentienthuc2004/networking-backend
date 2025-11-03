@@ -16,7 +16,6 @@ public class KafkaMessageConsumer {
     private static final Logger log = LoggerFactory.getLogger(KafkaMessageConsumer.class);
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final StreamProcessorService streamProcessorService;
-
     public KafkaMessageConsumer(StreamProcessorService streamProcessorService) {
         this.streamProcessorService = streamProcessorService;
     }
